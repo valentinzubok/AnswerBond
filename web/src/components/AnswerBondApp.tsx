@@ -16,6 +16,7 @@ import {
   type Schedule,
   fileChallenge,
   getAnswer,
+  getChallenge,
   getCredit,
   getRound,
   getSchedule,
@@ -201,27 +202,26 @@ export function AnswerBondApp() {
   const submitPost = () => {
     if (!me || !provider || postProblem) return;
     const sent = BigInt(stakeWei);
+    // This transaction's own return value ({posted, answer_id | credited}), from its receipt.
+    let returned: unknown;
     void run(
       "Post answer",
       async (onStage) => {
-        const countBefore = answerTotal;
-        const creditBefore = await getCredit(me);
-        const hash = await postAnswer(
+        const tx = await postAnswer(
           me,
           provider,
           { question: q.trim(), answer: ans.trim(), domains: doms.domains, challengeWindow: Number(windowMin) * 60, rounds: rounds3 ? 3 : 1, interval: Number(intervalMin) * 60, resolveWindow: Number(resolveMin) * 60 },
           sent,
           onStage,
         );
-        sessionStorage.setItem(`ab:post:${hash}`, JSON.stringify({ countBefore: countBefore.toString(), creditBefore: creditBefore.toString() }));
-        return hash;
+        returned = tx.returned;
+        return tx.hash;
       },
-      async (hash) => {
-        const saved = JSON.parse(sessionStorage.getItem(`ab:post:${hash}`) || "{}");
-        const page = await listAnswers(Number(saved.countBefore || 0), PER_PAGE);
-        const o = postOutcome(page.items, me, BigInt(saved.creditBefore || "0"), await getCredit(me), sent);
-        const mine = page.items.filter((x) => x.operator.toLowerCase() === me.toLowerCase());
-        if (o.verdict === "done" && mine.length) setSelected(mine[mine.length - 1].answer_id);
+      async () => {
+        const id = (returned as { answer_id?: unknown } | undefined)?.answer_id;
+        const record = typeof id === "number" ? await getAnswer(id) : null;
+        const o = postOutcome(returned, me, sent, record);
+        if (o.verdict === "done" && record) setSelected(record.answer_id);
         return o;
       },
     );
@@ -235,17 +235,18 @@ export function AnswerBondApp() {
     if (!me || !provider || !answer || srcProblem) return;
     const id = answer.answer_id;
     const sent = BigInt(answer.stake);
+    let returned: unknown;
     void run(
       "Challenge",
       async (onStage) => {
-        const before = { count: answer.challenge_count, credit: await getCredit(me) };
-        sessionStorage.setItem("ab:ch", JSON.stringify({ count: before.count, credit: before.credit.toString() }));
-        return fileChallenge(me, provider, id, source.trim(), sent, onStage);
+        const tx = await fileChallenge(me, provider, id, source.trim(), sent, onStage);
+        returned = tx.returned;
+        return tx.hash;
       },
       async () => {
-        const saved = JSON.parse(sessionStorage.getItem("ab:ch") || "{}");
-        const page = await listChallenges(id, Number(saved.count || 0), PER_PAGE);
-        return challengeOutcome(page.items, me, BigInt(saved.credit || "0"), await getCredit(me), sent);
+        const index = (returned as { index?: unknown } | undefined)?.index;
+        const record = typeof index === "number" ? await getChallenge(id, index) : null;
+        return challengeOutcome(returned, me, sent, record);
       },
     );
   };

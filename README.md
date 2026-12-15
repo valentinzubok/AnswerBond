@@ -88,6 +88,7 @@ get_schedule(id) / preview_settlement(id) / get_credit / get_balance / get_event
 | The evidence disappears | Every round is stored for good: URL, fetch status, sha-256 and length of the page, the page text read, `contradicted`, quote, reason, flags, who and when | `test_every_round_is_kept_with_its_evidence`, `test_events_record_each_step` |
 | The registry fills up | No cap: `TreeMap`s, at least 1 GEN per answer, paged views | `test_many_answers_have_no_cap_and_are_paged`, `test_many_challenges_on_one_answer_are_paged` |
 | The books drift | balance == held + credits after every step of a 300-step random run, and 0 at the end | `test_the_books_balance_through_a_random_run` |
+| The console calls a posted bond refused because another bond was settled between its credit reads (steward request) | The console decides a post or a challenge from **that transaction's own return value**, read from its receipt: `posted` / `challenged`, then the `answer_id` / `index` (checked against the record at that id: my address, my stake) or the `credited` amount. The operator's aggregate credit is not an input, so a concurrent `settle` of an older bond cannot flip the result; an unreadable return value shows "Result not readable", never a refusal. Contract unchanged | console (vitest): `race: a concurrent settle credits the operator between the reads` > `posted bond is reported as posted although credit rose by >= the new stake`, `a refused bond is still refused when a withdrawal empties the credit between the reads`; `txReturn` tests on receipt shapes from Studio Dev |
 
 ### What you still trust (limits, stated plainly)
 
@@ -141,10 +142,13 @@ get_schedule(id) / preview_settlement(id) / get_credit / get_balance / get_event
   state, every validator round with the page text they read, its sha-256, the quote and the reason, and what `settle`
   would book now (`preview_settlement`).
 * **Writes through MetaMask** on chain 61997: post and stake an answer, challenge it, run a round, settle, withdraw.
-* **Success is read from the chain, never from the receipt.** A refused bond or challenge is accepted by consensus
-  but credited back; the console compares the credit and the stored challenges before and after the call and says
-  "NOT accepted" with the credit and a withdraw button. A round that validators disagreed on records nothing, and the
-  console says so. That logic is in [`web/src/lib/outcome.ts`](web/src/lib/outcome.ts), tested with vitest in CI.
+* **Success is never read from the receipt status alone.** A refused bond or challenge is accepted by consensus
+  but credited back. The console decides a post or a challenge from that transaction's own return value
+  (`posted` / `challenged`, then the `answer_id` / `index` checked against the record at that id, or the `credited`
+  amount) and says "NOT accepted" with that credit and a withdraw button. It never diffs your aggregate credit: a
+  settlement of another bond between two reads would move it. A round that validators disagreed on records nothing,
+  and the console says so. That logic is in [`web/src/lib/outcome.ts`](web/src/lib/outcome.ts) and
+  [`web/src/lib/receipt.ts`](web/src/lib/receipt.ts), tested with vitest in CI.
 * **The form checks what the contract checks** (domain list, https source on an allowed domain, windows that fit
   every round) so a typo costs no transaction; the trust assumptions and deadlines are shown before GEN is committed.
 
@@ -175,7 +179,7 @@ every method takes `self`; helpers live at module level.
 ```bash
 pip install -r requirements-dev.txt
 python3 -m pytest -q      # 119 tests (73 test functions, some parametrized)
-cd web && npm ci && npx tsc --noEmit && npm run lint && npm test && npm run build   # 38 console tests
+cd web && npm ci && npx tsc --noEmit && npm run lint && npm test && npm run build   # 45 console tests
 ```
 
 [`tests/test_answerbond.py`](tests/test_answerbond.py) is grouped like the risk table above; every test it names exists

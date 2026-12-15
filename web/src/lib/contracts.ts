@@ -1,6 +1,6 @@
 import { once } from "./once";
 import { CONTRACT_ADDRESS } from "./config";
-import { type Address, type TxStage, parseJson, readContract, writeAndWait } from "./genlayer";
+import { type Address, type TxResult, type TxStage, parseJson, readContract, writeAndWait } from "./genlayer";
 
 export type Answer = {
   answer_id: number;
@@ -152,23 +152,23 @@ export function postAnswer(
   f: { question: string; answer: string; domains: string[]; challengeWindow: number; rounds: number; interval: number; resolveWindow: number },
   stakeWei: bigint,
   onStage?: Stage,
-) {
+): Promise<TxResult> {
   const args = [f.question, f.answer, JSON.stringify(f.domains), String(f.challengeWindow), String(f.rounds), String(f.interval), String(f.resolveWindow)];
   return writeAndWait(me, provider, A, "post_answer", args, onStage, stakeWei);
 }
 
-export function fileChallenge(me: Address, provider: unknown, id: number, url: string, bondWei: bigint, onStage?: Stage) {
+export function fileChallenge(me: Address, provider: unknown, id: number, url: string, bondWei: bigint, onStage?: Stage): Promise<TxResult> {
   return writeAndWait(me, provider, A, "challenge", [id, url], onStage, bondWei);
 }
 
 export function resolveRound(me: Address, provider: unknown, id: number, index: number, onStage?: Stage) {
-  return writeAndWait(me, provider, A, "resolve", [id, index], onStage);
+  return writeAndWait(me, provider, A, "resolve", [id, index], onStage).then((r) => r.hash);
 }
 
 export function settleAnswer(me: Address, provider: unknown, id: number, onStage?: Stage) {
-  return writeAndWait(me, provider, A, "settle", [id], onStage);
+  return writeAndWait(me, provider, A, "settle", [id], onStage).then((r) => r.hash);
 }
 
 export function withdrawCredit(me: Address, provider: unknown, onStage?: Stage) {
-  return writeAndWait(me, provider, A, "withdraw_credit", [], onStage);
+  return writeAndWait(me, provider, A, "withdraw_credit", [], onStage).then((r) => r.hash);
 }

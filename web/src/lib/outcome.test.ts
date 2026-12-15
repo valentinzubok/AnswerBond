@@ -17,42 +17,118 @@ const OTHER = "0x0000000000000000000000000000000000000002";
 const GEN = BigInt(10) ** BigInt(18);
 const Z = BigInt(0);
 
-describe("a refused payable call is never shown as success", () => {
-  it("post_answer: credit grew by what was sent -> NOT bonded, credit shown", () => {
-    const o = postOutcome([], ME, Z, GEN / BigInt(2), GEN / BigInt(2));
+describe("a payable call is decided from its own transaction result", () => {
+  const rec = (answer_id: number, operator: string, stake: bigint) => ({ answer_id, operator, stake: stake.toString() });
+
+  it("post_answer: posted=false -> NOT bonded, credit is the amount this tx returned", () => {
+    const o = postOutcome({ posted: false, credited: (GEN / BigInt(2)).toString(), reason: "the stake is below the minimum" }, ME, GEN / BigInt(2), null);
     expect(o.verdict).toBe("refused");
     expect(o.title).toMatch(/NOT/);
     expect(o.credit).toBe((GEN / BigInt(2)).toString());
+    expect(o.detail).toContain("the stake is below the minimum");
   });
 
-  it("post_answer: a new answer by me with my stake -> bonded, id taken from chain", () => {
-    const fresh = [
-      { answer_id: 4, operator: OTHER, stake: (BigInt(2) * GEN).toString() },
-      { answer_id: 5, operator: ME.toLowerCase(), stake: (BigInt(2) * GEN).toString() },
-    ];
-    const o = postOutcome(fresh, ME, Z, Z, BigInt(2) * GEN);
+  it("post_answer: posted=true + answer_id, record matches -> bonded with that id", () => {
+    const o = postOutcome({ posted: true, answer_id: 5, challenge_deadline: 1 }, ME, BigInt(2) * GEN, rec(5, ME.toLowerCase(), BigInt(2) * GEN));
     expect(o.verdict).toBe("done");
     expect(o.title).toContain("#5");
   });
 
-  it("post_answer: someone else's new answer is not mine -> waiting", () => {
-    expect(postOutcome([{ answer_id: 4, operator: OTHER, stake: GEN.toString() }], ME, Z, Z, GEN).verdict).toBe("pending");
+  it("post_answer: posted=true but the record at that id is someone else's -> not reported as mine", () => {
+    expect(postOutcome({ posted: true, answer_id: 4 }, ME, GEN, rec(4, OTHER, GEN)).verdict).toBe("pending");
   });
 
-  it("challenge: refused with credit (self-challenge, wrong bond, disallowed domain) -> NOT accepted", () => {
-    const o = challengeOutcome([], ME, GEN, BigInt(3) * GEN, BigInt(2) * GEN);
+  it("post_answer: posted=true, record not readable yet -> waiting, never refused", () => {
+    const o = postOutcome({ posted: true, answer_id: 9 }, ME, GEN, null);
+    expect(o.verdict).toBe("pending");
+    expect(o.title).toContain("#9 posted");
+  });
+
+  it("post_answer: no readable return value -> waiting, never a guess", () => {
+    for (const r of [undefined, null, "{}", {}, { posted: "true", answer_id: 1 }, { posted: true }, { posted: true, answer_id: "1" }]) {
+      expect(postOutcome(r, ME, GEN, rec(1, ME, GEN)).verdict).toBe("pending");
+    }
+  });
+
+  it("challenge: challenged=false -> NOT accepted, credit from the return value", () => {
+    const o = challengeOutcome({ challenged: false, credited: (BigInt(2) * GEN).toString(), reason: "one challenge per address" }, ME, BigInt(2) * GEN, null);
     expect(o.verdict).toBe("refused");
     expect(o.credit).toBe((BigInt(2) * GEN).toString());
   });
 
-  it("challenge: my new challenge on chain -> filed", () => {
-    const o = challengeOutcome([{ index: 1, challenger: ME, bond: GEN.toString() }], ME, Z, Z, GEN);
+  it("challenge: challenged=true + index, record matches -> filed", () => {
+    const o = challengeOutcome({ challenged: true, answer_id: 0, index: 1, resolve_deadline: 1 }, ME, GEN, { index: 1, challenger: ME, bond: GEN.toString() });
     expect(o.verdict).toBe("done");
     expect(o.title).toBe("Challenge 1 filed");
   });
 
-  it("challenge: nothing visible yet -> waiting, never success", () => {
-    expect(challengeOutcome([], ME, Z, Z, GEN).verdict).toBe("pending");
+  it("challenge: nothing readable -> waiting, never success", () => {
+    expect(challengeOutcome(undefined, ME, GEN, null).verdict).toBe("pending");
+  });
+});
+
+/**
+ * Steward request: anyone settles an OLDER bond of the operator between the console's credit
+ * reads for a successful post, crediting the operator at least the new stake. The old console
+ * diffed aggregate credit and said the new bond was refused. This replays that interleaving on
+ * a tiny fake chain and runs the console's decision on what it would read.
+ */
+describe("race: a concurrent settle credits the operator between the reads", () => {
+  type Row = { answer_id: number; operator: string; stake: string; settled: boolean };
+  function fakeChain() {
+    const credit = new Map<string, bigint>();
+    const answers: Row[] = [];
+    const add = (who: string, wei: bigint) => credit.set(who.toLowerCase(), (credit.get(who.toLowerCase()) ?? Z) + wei);
+    return {
+      getCredit: (who: string) => credit.get(who.toLowerCase()) ?? Z,
+      getAnswer: (id: number) => answers[id] ?? null,
+      post(sender: string, value: bigint) {
+        if (value < GEN) {
+          add(sender, value);
+          return { posted: false, credited: value.toString(), reason: "the stake is below the minimum" };
+        }
+        const id = answers.length;
+        answers.push({ answer_id: id, operator: sender, stake: value.toString(), settled: false });
+        return { posted: true, answer_id: id, challenge_deadline: 0 };
+      },
+      settle(id: number) {
+        const a = answers[id];
+        a.settled = true;
+        add(a.operator, BigInt(a.stake)); // the answer stood: the stake goes back to the operator as credit
+      },
+      withdraw(who: string) {
+        credit.set(who.toLowerCase(), Z);
+      },
+    };
+  }
+
+  it("posted bond is reported as posted although credit rose by >= the new stake", () => {
+    const chain = fakeChain();
+    const older = chain.post(ME, BigInt(3) * GEN) as { answer_id: number };
+    const creditBefore = chain.getCredit(ME); // the console's first credit read
+    const stake = BigInt(2) * GEN;
+    const returned = chain.post(ME, stake); // this transaction: posted
+    chain.settle(older.answer_id); // someone else settles the older bond: +3 GEN credit to the operator
+    const creditAfter = chain.getCredit(ME); // the console's second credit read
+    expect(creditAfter - creditBefore >= stake).toBe(true); // exactly what fooled the aggregate diff
+
+    const o = postOutcome(returned, ME, stake, chain.getAnswer((returned as { answer_id: number }).answer_id));
+    expect(o.verdict).toBe("done");
+    expect(o.title).toBe("Answer #1 is bonded");
+    expect(o.credit).toBeUndefined();
+    expect(o.title).not.toMatch(/NOT/);
+  });
+
+  it("a refused bond is still refused when a withdrawal empties the credit between the reads", () => {
+    const chain = fakeChain();
+    const sent = GEN / BigInt(2);
+    const returned = chain.post(ME, sent); // refused, 0.5 GEN credited
+    chain.withdraw(ME); // the operator withdraws in another tab: aggregate credit back to 0
+    expect(chain.getCredit(ME)).toBe(Z);
+
+    const o = postOutcome(returned, ME, sent, null);
+    expect(o.verdict).toBe("refused");
+    expect(o.credit).toBe(sent.toString());
   });
 });
 

@@ -3,7 +3,7 @@ import { studioDevnet } from "genlayer-js/chains";
 import type { CalldataEncodable } from "genlayer-js/types";
 import { EXPLORER_BASE, RPC_URL } from "./config";
 import { isTransportError } from "./readError";
-import { txFailure } from "./receipt";
+import { txFailure, txReturn } from "./receipt";
 
 export type Address = `0x${string}`;
 
@@ -76,6 +76,9 @@ export async function readContract<T = unknown>(
  */
 export type TxStage = "accepted" | "finalized";
 
+/** The hash and the value the call returned, read from this transaction's own receipt. */
+export type TxResult = { hash: string; returned: unknown };
+
 export async function writeAndWait(
   account: Address,
   provider: unknown,
@@ -84,7 +87,7 @@ export async function writeAndWait(
   args: CalldataEncodable[] = [],
   onStage?: (stage: TxStage, hash: string) => void,
   value: bigint = BigInt(0),
-): Promise<string> {
+): Promise<TxResult> {
   const client = getWriteClient(account, provider as EthereumProvider);
   // Studio Dev enforces the fee system: every tx must carry a non-zero fee deposit.
   const fees = await client.estimateTransactionFees({});
@@ -119,7 +122,7 @@ export async function writeAndWait(
   void waitForFinalized(hash).then((ok) => {
     if (ok) onStage?.("finalized", hash);
   });
-  return hash;
+  return { hash, returned: txReturn(receipt) };
 }
 
 /** Poll the transaction until the chain reports FINALIZED. Returns false on timeout. */

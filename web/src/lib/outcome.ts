@@ -3,8 +3,11 @@
  * contract refuses a bond or a challenge in its return value and books the money as a credit
  * (a refused payable call must not revert, or the value would be lost), a round can produce no
  * vote, and a round on which validators disagree records nothing. The console therefore never
- * reports success from the receipt alone. It reads the chain after the call and decides with
- * these functions, which are pure so they are tested.
+ * reports success from the receipt status alone. A payable call is decided from that
+ * transaction's own return value (posted/challenged, the id or the credited amount), checked
+ * against the record at that id; never from a difference of two aggregate credit reads, which
+ * other transactions move. Other calls are decided from a chain read after the call. The
+ * functions are pure so they are tested.
  */
 import { LIMITS } from "./config";
 
@@ -30,57 +33,80 @@ export const fmtGen = (wei: bigint) => {
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
-const WAIT: Outcome = {
-  verdict: "pending",
-  title: "Waiting for the chain",
-  detail: "The transaction is accepted but its effect is not visible yet. Refresh in a moment.",
-};
+const DIGITS = /^\d+$/;
+const asObj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+const asId = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
 
-function refusedWithCredit(what: string, gained: bigint): Outcome {
+function unreadable(what: string): Outcome {
   return {
-    verdict: "refused",
-    title: `${what} was NOT accepted`,
-    detail: `The contract refused it and credited your ${fmtGen(gained)} GEN back to you instead of holding it. The reason is in the transaction's return value (explorer link). Take the GEN back with "Withdraw credit".`,
-    credit: gained.toString(),
+    verdict: "pending",
+    title: "Result not readable",
+    detail: `The transaction is decided but its return value could not be read here, so the console does not guess whether the ${what} was accepted. Open the explorer link: the return value says posted/challenged true or false. Your credit balance alone does not tell, because other transactions (a settlement of another bond) also credit you.`,
   };
 }
 
-export type NewAnswer = { answer_id: number; operator: string; stake: string };
-
-/**
- * After post_answer. `fresh` are the answers whose id is at or above the count read BEFORE the
- * call (another operator may have posted at the same moment, so the id is not assumed).
- */
-export function postOutcome(fresh: NewAnswer[], me: string, creditBefore: bigint, creditAfter: bigint, sent: bigint): Outcome {
-  const gained = creditAfter - creditBefore;
-  if (sent > ZERO && gained >= sent) return refusedWithCredit("The bond", gained);
-  const mine = fresh.filter((a) => same(a.operator, me) && BigInt(a.stake) === sent);
-  if (mine.length) {
-    const a = mine[mine.length - 1];
-    return {
-      verdict: "done",
-      title: `Answer #${a.answer_id} is bonded`,
-      detail: `${fmtGen(sent)} GEN is staked behind it. It can only go to a challenger whose source validators find contradicts the answer, or back to you after the challenge window.`,
-    };
-  }
-  return WAIT;
+function refusedFromReturn(what: string, ret: Record<string, unknown>, sent: bigint): Outcome {
+  // The amount the contract says THIS call credited; never a difference of two balance reads.
+  const credited = typeof ret.credited === "string" && DIGITS.test(ret.credited) ? BigInt(ret.credited) : sent;
+  const why = typeof ret.reason === "string" && ret.reason ? ` Reason: ${ret.reason}.` : "";
+  return {
+    verdict: "refused",
+    title: `${what} was NOT accepted`,
+    detail: `The contract refused it and credited your ${fmtGen(credited)} GEN back to you instead of holding it.${why} Take the GEN back with "Withdraw credit".`,
+    credit: credited.toString(),
+  };
 }
 
-export type NewChallenge = { index: number; challenger: string; bond: string };
+/** The answer record read from chain by the id the transaction returned. */
+export type PostedRecord = { answer_id: number; operator: string; stake: string } | null;
 
-/** After challenge. `fresh` are the challenges at or above the count read before the call. */
-export function challengeOutcome(fresh: NewChallenge[], me: string, creditBefore: bigint, creditAfter: bigint, sent: bigint): Outcome {
-  const gained = creditAfter - creditBefore;
-  if (sent > ZERO && gained >= sent) return refusedWithCredit("The challenge", gained);
-  const mine = fresh.filter((c) => same(c.challenger, me));
-  if (mine.length) {
-    return {
-      verdict: "done",
-      title: `Challenge ${mine[0].index} filed`,
-      detail: "Your counter-bond is held. Anyone can now run a round: validators read your source and must agree whether it clearly contradicts the answer.",
-    };
+/**
+ * After post_answer. Decided from THIS transaction's return value (`posted`, then `answer_id`
+ * or `credited`), read from its receipt, and checked against the answer record at that id.
+ * The operator's aggregate credit is deliberately not an input: anyone can settle an older
+ * bond of the same operator between two reads and credit it at least the new stake, which a
+ * before/after credit diff would misread as this bond being refused.
+ */
+export function postOutcome(returned: unknown, me: string, sent: bigint, record: PostedRecord): Outcome {
+  const ret = asObj(returned);
+  if (!ret || typeof ret.posted !== "boolean") return unreadable("bond");
+  if (ret.posted === false) return refusedFromReturn("The bond", ret, sent);
+  const id = asId(ret.answer_id);
+  if (id === null) return unreadable("bond");
+  if (!record || record.answer_id !== id) {
+    return { verdict: "pending", title: `Answer #${id} posted, not readable yet`, detail: `This transaction returned posted = true for answer #${id}; the record is not visible from the read node yet. Refresh in a moment.` };
   }
-  return WAIT;
+  if (!same(record.operator, me) || BigInt(record.stake) !== sent) {
+    return { verdict: "pending", title: `Answer #${id} does not match`, detail: `The transaction returned answer #${id}, but the record on chain shows a different operator or stake. Check the explorer link before relying on it.` };
+  }
+  return {
+    verdict: "done",
+    title: `Answer #${id} is bonded`,
+    detail: `${fmtGen(sent)} GEN is staked behind it. It can only go to a challenger whose source validators find contradicts the answer, or back to you after the challenge window.`,
+  };
+}
+
+/** The challenge record read from chain by the index the transaction returned. */
+export type FiledRecord = { index: number; challenger: string; bond: string } | null;
+
+/** After challenge: same rule as post_answer, from `challenged`, `index` / `credited`. */
+export function challengeOutcome(returned: unknown, me: string, sent: bigint, record: FiledRecord): Outcome {
+  const ret = asObj(returned);
+  if (!ret || typeof ret.challenged !== "boolean") return unreadable("challenge");
+  if (ret.challenged === false) return refusedFromReturn("The challenge", ret, sent);
+  const index = asId(ret.index);
+  if (index === null) return unreadable("challenge");
+  if (!record || record.index !== index) {
+    return { verdict: "pending", title: `Challenge ${index} filed, not readable yet`, detail: `This transaction returned challenged = true for challenge ${index}; the record is not visible from the read node yet. Refresh in a moment.` };
+  }
+  if (!same(record.challenger, me) || BigInt(record.bond) !== sent) {
+    return { verdict: "pending", title: `Challenge ${index} does not match`, detail: "The record on chain shows a different challenger or bond. Check the explorer link before relying on it." };
+  }
+  return {
+    verdict: "done",
+    title: `Challenge ${index} filed`,
+    detail: "Your counter-bond is held. Anyone can now run a round: validators read your source and must agree whether it clearly contradicts the answer.",
+  };
 }
 
 export type RoundSeen = { round: number; finding: string; outcome: string; reason: string; fetch_status: string } | null;
